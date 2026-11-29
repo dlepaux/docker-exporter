@@ -77,7 +77,7 @@ Radxa Rock 5B+, 8 cores, 24 GB, vendor kernel 6.1.115, Docker 29.8.0, cgroup v2.
 
 cAdvisor's cost grows with the number of containers and how busy they are. docker-exporter's stays near flat: from 7 to 41 containers on the host it went from 0.13% to 0.67% of a core, and from 4.2 to 5.1 MiB.
 
-The scrape times go the other way, and that's expected. docker-exporter collects when it's scraped, so a scrape waits 2 to 3 s for the Docker stats API. cAdvisor serves a cache that its background loop keeps filling, so a scrape returns in well under a second. Both fit inside a 15 s interval.
+The scrape times go the other way, and that's expected. docker-exporter collects when it's scraped, so in 1.6.0 a scrape waited 2 to 3 s for the Docker stats API. That wait was Docker priming a CPU sample the exporter never used, and the stats queries have been one-shot since, which removes it (see [architecture](../guide/architecture.md#per-scrape-collection)). cAdvisor serves a cache that its background loop keeps filling, so a scrape returns in well under a second. Both fit inside a 15 s interval.
 
 ## Image and privileges
 
