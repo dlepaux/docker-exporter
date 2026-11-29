@@ -41,9 +41,12 @@ pub struct AppState {
 /// Per-request timeout for the HTTP server.
 ///
 /// Defense-in-depth against slow clients holding TCP connections open
-/// indefinitely (slowloris). Comfortably above the 5 s per-container stats
-/// timeout multiplied by the worst-case scrape duration we've measured
-/// (~3 s on 30+ containers), so legitimate scrapes never trip it. The
+/// indefinitely (slowloris). A healthy scrape takes well under a second
+/// (one-shot stats, see `collector::stats_options`). A daemon that stalls
+/// every query costs the 5 s per-container timeout once per wave of 64
+/// containers (inspects cover stopped ones too), which reaches this bound
+/// only past 320 containers,
+/// and Prometheus' own scrape timeout has given up on it long before. The
 /// Docker `HEALTHCHECK` (native `--health` TCP probe, 2 s budget) doesn't
 /// touch this HTTP path at all, so it never interacts with this timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

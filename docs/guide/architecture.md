@@ -12,8 +12,10 @@ docker-exporter has **no background loop**. Everything happens on the request.
 On each `GET /metrics`, the exporter:
 
 1. Lists all containers, running **and** stopped, so `container_state` covers every state.
-2. For every container, concurrently fetches **stats** (`bollard::stats(stream=false)`) and an **inspect** (health + restart policy + exit code), each with a **5 s timeout**. Containers are processed at a **bounded concurrency of 64**, not all at once.
+2. For every container, concurrently fetches **stats** (`bollard::stats(stream=false, one-shot=true)`) and an **inspect** (health + restart policy + exit code), each with a **5 s timeout**. Containers are processed at a **bounded concurrency of 64**, not all at once.
 3. Encodes the result as Prometheus text.
+
+`one-shot` matters more than it looks. Without it, Docker holds every `stream=false` stats reply for two cycles of its collector, each a 1 s sleep plus a serial pass over every subscribed container, only to fill `precpu_stats` for a CPU percentage. The exporter never reads that field, because CPU is exported as the cumulative counter and Prometheus takes the rate. Each wave of 64 containers then cost about 2 to 2.5 s, which put a 222-container host at 9.3 s, past a 10 s scrape timeout. A one-shot reply is the same read, returned at once, so no query waits on the collector however many containers there are.
 
 Stats are skipped for containers that are neither `running` nor `paused`: Docker has no sample for them, so they publish no resource series either way, and skipping just avoids a doomed request.
 
