@@ -19,7 +19,14 @@
 # `rand::rng()`. Reaches us only via axum-test → rust-multipart-rfc7578_2
 # → rand. Same scoping argument as above: dev-dependency, never reaches
 # the released artefact.
-ignore = ["RUSTSEC-2026-0009", "RUSTSEC-2026-0097"]
+#
+# RUSTSEC-2026-0543 — `chrono` unmaintained (an "unmaintained" notice, no
+# vulnerability). Reaches us only via axum-test → expect-json → chrono;
+# `cargo tree -e normal,build -i chrono` prints nothing, so the released
+# binary does not link it. Published 2026-11-29, it turned the gate red on a
+# PR that does not touch dependencies (HL-1142). Re-verify on each axum-test
+# release, and drop this once expect-json moves to jiff or time.
+ignore = ["RUSTSEC-2026-0009", "RUSTSEC-2026-0097", "RUSTSEC-2026-0543"]
 
 [licenses]
 allow = [
