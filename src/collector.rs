@@ -439,13 +439,15 @@ async fn list_and_collect(
 ///
 /// `one-shot` is what keeps a scrape's cost flat in the container count. Without
 /// it, a `stream=false` request still subscribes to dockerd's stats collector and
-/// is held until the collector has ticked twice (its interval is 1 s), only so
-/// that it can fill `precpu_stats` for a CPU percentage. Every query then waits
-/// 1–2 s, and with [`MAX_CONCURRENT_CONTAINER_QUERIES`] in flight a scrape costs
-/// one such wait per 64 running containers: 9.3 s at 222 containers on srv-gordon,
-/// past Prometheus' 10 s timeout (HL-1142). Nothing here reads `precpu_stats`:
-/// CPU is exported as the cumulative `total_usage` counter and Prometheus takes
-/// the rate, so the priming sample bought nothing. Requires Docker API ≥ 1.41.
+/// is held for two collector cycles, only so that it can fill `precpu_stats` for
+/// a CPU percentage. A cycle is a 1 s sleep plus a serial pass over every
+/// subscribed container, so with [`MAX_CONCURRENT_CONTAINER_QUERIES`] in flight
+/// each wave of 64 running containers cost about 2–2.5 s: 9.3 s at 222 containers
+/// on srv-gordon, past Prometheus' 10 s timeout (HL-1142). Nothing here reads
+/// `precpu_stats`: CPU is exported as the cumulative `total_usage` counter and
+/// Prometheus takes the rate, so the priming sample bought nothing. The one-shot
+/// reply is the same `GetContainerStats` read the collector publishes, returned
+/// at once. Docker honours the flag from API 1.41; bollard requests 1.53.
 fn stats_options() -> StatsOptions {
     StatsOptionsBuilder::default()
         .stream(false)
@@ -835,12 +837,27 @@ mod tests {
 
     /// A Docker daemon stand-in on a unix socket, serving `count` running
     /// containers. Its stats endpoint holds a `stream=false` query that lacks
-    /// `one-shot` for `priming`, as dockerd does while its collector ticks twice
-    /// to fill `precpu_stats`, and answers a one-shot query at once.
-    async fn fake_daemon(count: usize, priming: Duration) -> (Docker, std::path::PathBuf) {
+    /// `one-shot` for `priming`, as dockerd does for two collector cycles to fill
+    /// `precpu_stats`, and counts it in the returned counter. A one-shot query is
+    /// answered at once.
+    ///
+    /// Client and server share the process, so the peak is about 4 fds per
+    /// in-flight container (256): over macOS' default soft limit of 256, under
+    /// Linux's 1024. The suite runs on Linux.
+    async fn fake_daemon(
+        count: usize,
+        priming: Duration,
+    ) -> (Docker, std::path::PathBuf, Arc<AtomicUsize>) {
+        // pid, sequence and time: unique across tests, runs and pid namespaces
+        // that share a /tmp.
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let socket = std::env::temp_dir().join(format!(
-            "docker-exporter-test-{}-{count}.sock",
-            std::process::id()
+            "docker-exporter-test-{}-{}-{nanos}.sock",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind test socket");
@@ -857,14 +874,17 @@ mod tests {
         let stats: serde_json::Value =
             serde_json::from_str(RUNNING_STATS).expect("fixture is JSON");
         let stats = stats.to_string() + "\n";
+        let held = Arc::new(AtomicUsize::new(0));
+        let held_by_server = Arc::clone(&held);
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
-            let (list, stats) = (list.clone(), stats.clone());
+            let (list, stats, held) = (list.clone(), stats.clone(), Arc::clone(&held_by_server));
             async move {
                 let path = req.uri().path();
                 let body = if path.ends_with("/containers/json") {
                     list
                 } else if path.ends_with("/stats") {
                     if !req.uri().query().unwrap_or("").contains("one-shot=true") {
+                        held.fetch_add(1, Ordering::Relaxed);
                         tokio::time::sleep(priming).await;
                     }
                     stats
@@ -878,16 +898,17 @@ mod tests {
         let path = socket.to_str().expect("utf-8 temp path");
         let docker = Docker::connect_with_unix(path, 30, bollard::API_DEFAULT_VERSION)
             .expect("client for the test socket");
-        (docker, socket)
+        (docker, socket, held)
     }
 
     #[tokio::test]
     async fn scrape_cost_does_not_grow_with_the_container_count() {
-        // 200 running containers at 64 in flight: had any stats query been held,
-        // the scrape would cost four waves of PRIMING, so finishing inside one
-        // PRIMING shows that none waited (HL-1142: 9.3 s at 222 containers).
+        // 200 running containers at 64 in flight: a held stats query costs a wave
+        // of PRIMING per 64 containers, 4 s here (HL-1142: 9.3 s at 222 containers
+        // on srv-gordon). The held count is the exact check; the time is the cost
+        // it stands for, with a margin for a loaded runner.
         const PRIMING: Duration = Duration::from_secs(1);
-        let (docker, socket) = fake_daemon(200, PRIMING).await;
+        let (docker, socket, held) = fake_daemon(200, PRIMING).await;
         let (inspect_failures, stats_failures) = (AtomicU64::new(0), AtomicU64::new(0));
         let exclude = ExcludeMatcher::parse("").expect("empty exclude is valid");
 
@@ -896,13 +917,18 @@ mod tests {
         let elapsed = start.elapsed();
         let _ = std::fs::remove_file(&socket);
 
+        assert_eq!(
+            held.load(Ordering::Relaxed),
+            0,
+            "stats queries without one-shot"
+        );
         assert!(result.docker_up);
         assert_eq!(result.containers.len(), 200);
         assert_eq!(stats_failures.load(Ordering::Relaxed), 0);
         assert_eq!(inspect_failures.load(Ordering::Relaxed), 0);
         assert!(result.containers.iter().all(|c| c.stats.is_some()));
         assert!(
-            elapsed < PRIMING,
+            elapsed < 2 * PRIMING,
             "scrape took {elapsed:?}: a stats query waited for dockerd's priming sample"
         );
     }
