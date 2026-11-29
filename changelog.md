@@ -1,3 +1,10 @@
+## [1.6.1](https://github.com/dlepaux/docker-exporter/compare/v1.6.0...v1.6.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **collector:** request one-shot stats so the scrape stays flat in the container count ([#73](https://github.com/dlepaux/docker-exporter/issues/73)) ([1077f2d](https://github.com/dlepaux/docker-exporter/commit/1077f2db11610f0e6a0c4f880f7dca76b52b6d0a))
+
 # [1.6.0](https://github.com/dlepaux/docker-exporter/compare/v1.5.4...v1.6.0) (2026-09-28)
 
 
